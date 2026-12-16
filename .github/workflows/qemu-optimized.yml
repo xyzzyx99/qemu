@@ -1,0 +1,176 @@
+name: QEMU Optimized Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      cpu:
+        description: Host CPU optimization
+        type: choice
+        options: [avx2, generic]
+        default: avx2
+      targets:
+        description: Guest architectures
+        type: choice
+        options: [x86, common, all]
+        default: x86
+      lto:
+        description: Enable link-time optimization
+        type: boolean
+        default: true
+  push:
+    branches: [master]
+    paths: ['.github/workflows/qemu-optimized.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CPU_PROFILE: ${{ inputs.cpu || 'avx2' }}
+      TARGET_PROFILE: ${{ inputs.targets || 'x86' }}
+      ENABLE_LTO: ${{ github.event_name != 'workflow_dispatch' || inputs.lto }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            base-devel git bison flex diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-ccache
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-python-pip
+            mingw-w64-ucrt-x86_64-glib2
+            mingw-w64-ucrt-x86_64-pixman
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-dtc
+            mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-libslirp
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-libssh
+            mingw-w64-ucrt-x86_64-libnfs
+            mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-gnutls
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-capstone
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: qemu-ucrt-${{ env.CPU_PROFILE }}-${{ env.TARGET_PROFILE }}-${{ env.ENABLE_LTO }}-${{ github.sha }}
+          restore-keys: |
+            qemu-ucrt-${{ env.CPU_PROFILE }}-${{ env.TARGET_PROFILE }}-${{ env.ENABLE_LTO }}-
+      - name: Configure
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$(cygpath -m "$PWD/.ccache")"
+          ccache --max-size=2G
+          ccache --zero-stats
+          case "$CPU_PROFILE" in
+            avx2) arch=x86-64-v3 ;;
+            generic) arch=x86-64 ;;
+            *) exit 1 ;;
+          esac
+          flags="-O3 -march=$arch -mtune=generic"
+          args=()
+          case "$TARGET_PROFILE" in
+            x86) args+=(--target-list=x86_64-softmmu,i386-softmmu) ;;
+            common) args+=(--target-list=x86_64-softmmu,i386-softmmu,aarch64-softmmu,arm-softmmu,riscv64-softmmu) ;;
+            all) ;;
+            *) exit 1 ;;
+          esac
+          if [[ "$ENABLE_LTO" == true ]]; then
+            args+=(--enable-lto)
+          else
+            args+=(--disable-lto)
+          fi
+          mkdir -p build stage
+          prefix="$(cygpath -m "$PWD/stage")"
+          cd build
+          ../configure \
+            --prefix="$prefix" \
+            --cc='ccache gcc' --cxx='ccache g++' \
+            --extra-cflags="$flags" --extra-cxxflags="$flags" \
+            --disable-debug-info --disable-docs --disable-werror \
+            --enable-whpx --enable-tcg --enable-sdl --enable-gtk \
+            --enable-slirp "${args[@]}"
+      - name: Build and install
+        run: |
+          set -euo pipefail
+          export CCACHE_DIR="$(cygpath -m "$PWD/.ccache")"
+          cd build
+          ninja -j "$(nproc)"
+          ninja install
+          ccache --show-stats
+      - name: Package runtime DLLs and firmware
+        run: |
+          set -euo pipefail
+          # QEMU's Windows install layout can place executables in the
+          # prefix itself or its bin subdirectory. Resolve dependencies
+          # recursively and copy beside each installed executable.
+          python - <<'PY'
+          import pathlib, subprocess, re, shutil
+          root = pathlib.Path('stage').resolve()
+          import os
+          libdir = pathlib.Path(os.environ['MINGW_PREFIX']) / 'bin'
+          # Convert MSYS paths for native Python.
+          libdir = pathlib.Path(subprocess.check_output(['cygpath','-w',str(libdir)], text=True).strip())
+          for folder in {p.parent for p in root.rglob('*.exe')}:
+              queue = list(folder.glob('*.exe')) + list(folder.glob('*.dll'))
+              seen = set()
+              while queue:
+                  binary = queue.pop()
+                  if binary.name.lower() in seen:
+                      continue
+                  seen.add(binary.name.lower())
+                  output = subprocess.check_output(['objdump','-p',str(binary)], text=True, errors='replace')
+                  for name in re.findall(r'DLL Name:\s*(\S+)', output):
+                      dest = folder / name
+                      src = libdir / name
+                      if not dest.exists() and src.is_file():
+                          shutil.copy2(src, dest)
+                      if dest.is_file() and name.lower() not in seen:
+                          queue.append(dest)
+          PY
+          find stage -iname '*.exe' -print0 | while IFS= read -r -d '' exe; do
+            strip --strip-debug "$exe"
+          done
+          cp COPYING COPYING.LIB stage/
+          # Validate startup without the MSYS2 runtime DLL search path.
+          qemu=$(find stage -iname qemu-system-x86_64.exe -print -quit)
+          img=$(find stage -iname qemu-img.exe -print -quit)
+          test -n "$qemu" && test -n "$img"
+          PATH=/usr/bin:/c/Windows/System32:/c/Windows "$qemu" --version
+          PATH=/usr/bin:/c/Windows/System32:/c/Windows "$img" --version
+          PATH=/usr/bin:/c/Windows/System32:/c/Windows "$qemu" -accel help
+          PATH=/usr/bin:/c/Windows/System32:/c/Windows "$img" create -f qcow2 smoke.qcow2 16M
+          PATH=/usr/bin:/c/Windows/System32:/c/Windows "$img" check smoke.qcow2
+          rm smoke.qcow2
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-windows-x64-${{ env.CPU_PROFILE }}-${{ env.TARGET_PROFILE }}-lto-${{ env.ENABLE_LTO }}
+          path: stage/
+          if-no-files-found: error
+          compression-level: 6
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-build-logs
+          path: build/meson-logs/
+          if-no-files-found: ignore
