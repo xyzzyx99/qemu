@@ -117,6 +117,9 @@ jobs:
           ninja -j "$(nproc)"
           ninja install
           ccache --show-stats
+      - name: Record MSYS2 runtime path
+        run: |
+          echo "QEMU_UCRT_BIN=$(cygpath -w "$MINGW_PREFIX/bin")" >> "$GITHUB_ENV"
       - name: Package runtime DLLs and firmware
         id: package
         timeout-minutes: 10
@@ -181,7 +184,7 @@ jobs:
           cp COPYING COPYING.LIB stage/
           echo "Packaging complete at $(date)"
       - name: Smoke test packaged binaries
-        timeout-minutes: 7
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -197,8 +200,8 @@ jobs:
           $img = Get-ChildItem stage -Recurse -File -Filter qemu-img.exe | Select-Object -First 1
           if (!$qemu -or !$img) { throw 'Required executables not found' }
           function Invoke-Smoke {
-              param([System.IO.FileInfo]$Exe, [string[]]$Arguments)
-              Write-Host "Testing: $($Exe.FullName) $($Arguments -join ' ')"
+              param([System.IO.FileInfo]$Exe, [string[]]$Arguments, [switch]$FullRuntime)
+              Write-Host "Testing: $($Exe.FullName) $($Arguments -join ' ') (FullRuntime=$FullRuntime)"
               $psi = [System.Diagnostics.ProcessStartInfo]::new()
               $psi.FileName = $Exe.FullName
               $psi.WorkingDirectory = $Exe.DirectoryName
@@ -207,19 +210,20 @@ jobs:
               $psi.RedirectStandardOutput = $true
               $psi.RedirectStandardError = $true
               $psi.Environment['PATH'] = "$($Exe.DirectoryName);$env:SystemRoot\System32;$env:SystemRoot"
+              if ($FullRuntime) { $psi.Environment['PATH'] = "$($psi.Environment['PATH']);$env:QEMU_UCRT_BIN" }
               foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
               $p = [System.Diagnostics.Process]::Start($psi)
               try {
                   $stdout = $p.StandardOutput.ReadToEndAsync()
                   $stderr = $p.StandardError.ReadToEndAsync()
-                  $timedOut = !$p.WaitForExit(60000)
+                  $timedOut = !$p.WaitForExit(15000)
                   if ($timedOut) {
                       $p.Kill($true)
                       $null = $p.WaitForExit(5000)
                   }
                   if ($stdout.Wait(5000)) { Write-Host $stdout.Result }
                   if ($stderr.Wait(5000)) { Write-Host $stderr.Result }
-                  if ($timedOut) { throw 'Native Windows process timed out after 60 seconds' }
+                  if ($timedOut) { throw 'Native Windows process timed out after 15 seconds' }
                   $hex = '0x{0:X8}' -f $p.ExitCode
                   Write-Host "Exit code: $($p.ExitCode) ($hex)"
                   if ($p.ExitCode -ne 0) { throw "Native Windows startup/test failed: $hex" }
@@ -230,13 +234,14 @@ jobs:
           try {
               foreach ($test in @(
                   @{ Exe=$qemu; Arguments=@('--version') },
+                  @{ Exe=$qemu; Arguments=@('--version'); FullRuntime=$true },
                   @{ Exe=$img; Arguments=@('--version') },
                   @{ Exe=$qemu; Arguments=@('-accel','help') },
                   @{ Exe=$img; Arguments=@('create','-f','qcow2',$disk,'16M') },
                   @{ Exe=$img; Arguments=@('check',$disk) }
               )) {
                   try { Invoke-Smoke @test }
-                  catch { $failed += $_.Exception.Message; Write-Warning $_.Exception.Message }
+                  catch { $message = "$($test.Exe.Name) $($test.Arguments -join ' ') (FullRuntime=$($test.FullRuntime)): $($_.Exception.Message)"; $failed += $message; Write-Warning $message }
               }
           } finally { Remove-Item $disk -ErrorAction SilentlyContinue }
           if ($failed.Count) { throw ($failed -join '; ') }
