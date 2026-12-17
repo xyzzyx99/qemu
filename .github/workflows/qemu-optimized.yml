@@ -51,7 +51,6 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-meson
             mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-python-pefile
             mingw-w64-ucrt-x86_64-python-pip
             mingw-w64-ucrt-x86_64-glib2
             mingw-w64-ucrt-x86_64-pixman
@@ -125,61 +124,38 @@ jobs:
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          echo "Collecting PE imports at $(date)"
+          echo "Bundling complete UCRT64 DLL runtime"
           python -u - <<'PYCODE'
-          import os, pathlib, shutil, subprocess, time
-          import pefile
-          from collections import deque
-          start = time.monotonic()
+          import os, pathlib, shutil, subprocess
           root = pathlib.Path('stage').resolve()
-          libdir = pathlib.Path(subprocess.check_output(
-              ['cygpath', '-w', os.environ['MINGW_PREFIX'] + '/bin'],
+          prefix = pathlib.Path(subprocess.check_output(
+              ['cygpath', '-w', os.environ['MINGW_PREFIX']],
               text=True).strip())
-          available = {p.name.lower(): p for p in libdir.glob('*.dll')}
-          imports = {}
-          dirs = [pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT'],
-                  pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT']]
-          def dependencies(path):
-              key = path.resolve()
-              if key not in imports:
-                  pe = pefile.PE(str(path), fast_load=True)
-                  try:
-                      pe.parse_data_directories(directories=dirs)
-                      entries = (getattr(pe, 'DIRECTORY_ENTRY_IMPORT', []) +
-                                 getattr(pe, 'DIRECTORY_ENTRY_DELAY_IMPORT', []))
-                      imports[key] = {e.dll.decode('ascii').lower() for e in entries}
-                  finally:
-                      pe.close()
-              return imports[key]
-          folders = sorted({p.parent for p in root.rglob('*.exe')})
+          folders = {p.parent for p in root.rglob('qemu-system-*.exe')}
+          folders.update(p.parent for p in root.rglob('qemu-img.exe'))
           if not folders:
-              raise RuntimeError('No installed executables found')
-          copied = 0
-          for folder in folders:
-              local = {p.name.lower(): p for p in folder.iterdir()
-                       if p.is_file() and p.suffix.lower() in ('.exe', '.dll')}
-              queue = deque((p, p) for p in local.values())
-              seen = set()
-              while queue:
-                  binary, source = queue.popleft()
-                  key = binary.name.lower()
-                  if key in seen:
-                      continue
-                  seen.add(key)
-                  print('Scanning', binary.name, flush=True)
-                  for name in sorted(dependencies(source)):
-                      if name in local:
-                          continue  # Already queued or processed.
-                      src = available.get(name)
-                      if src is None:
-                          continue  # Windows DLL or external runtime.
-                      dest = folder / src.name
+              raise RuntimeError('No installed QEMU executables found')
+          dlls = list((prefix / 'bin').glob('*.dll'))
+          for folder in sorted(folders):
+              for src in dlls:
+                  dest = folder / src.name
+                  if not dest.exists():
                       shutil.copy2(src, dest)
-                      local[name] = dest
-                      queue.append((dest, src))
-                      copied += 1
-              print(f'Finished {folder}: {len(seen)} binaries')
-          print(f'Copied {copied} DLLs in {time.monotonic()-start:.1f} seconds')
+              for pattern in ('gspawn-win*-helper*.exe', 'gdbus.exe'):
+                  for src in (prefix / 'bin').glob(pattern):
+                      shutil.copy2(src, folder / src.name)
+              print(f'Bundled {len(dlls)} runtime DLL candidates in {folder}')
+              # GTK runtime paths are relative to the executable prefix.
+              for rel in ('lib/gdk-pixbuf-2.0', 'lib/gtk-3.0',
+                          'lib/gio/modules', 'share/glib-2.0/schemas',
+                          'share/icons', 'share/mime', 'share/gtk-3.0'):
+                  src = prefix / rel
+                  if src.is_dir():
+                      shutil.copytree(src, folder / rel, dirs_exist_ok=True)
+              # Include available runtime license notices.
+              if (prefix / 'share/licenses').is_dir():
+                  shutil.copytree(prefix / 'share/licenses',
+                                  folder / 'share/licenses', dirs_exist_ok=True)
           PYCODE
           cp COPYING COPYING.LIB stage/
           echo "Packaging complete at $(date)"
@@ -237,11 +213,12 @@ jobs:
                   @{ Exe=$qemu; Arguments=@('--version'); FullRuntime=$true },
                   @{ Exe=$img; Arguments=@('--version') },
                   @{ Exe=$qemu; Arguments=@('-accel','help') },
+                  @{ Exe=$qemu; Arguments=@('-accel','help'); FullRuntime=$true },
                   @{ Exe=$img; Arguments=@('create','-f','qcow2',$disk,'16M') },
                   @{ Exe=$img; Arguments=@('check',$disk) }
               )) {
                   try { Invoke-Smoke @test }
-                  catch { $message = "$($test.Exe.Name) $($test.Arguments -join ' ') (FullRuntime=$($test.FullRuntime)): $($_.Exception.Message)"; $failed += $message; Write-Warning $message }
+                  catch { $message = "$($test.Exe.Name) $($test.Arguments -join ' ') (FullRuntime=$([bool]$test.FullRuntime)): $($_.Exception.Message)"; $failed += $message; Write-Warning $message }
               }
           } finally { Remove-Item $disk -ErrorAction SilentlyContinue }
           if ($failed.Count) { throw ($failed -join '; ') }
