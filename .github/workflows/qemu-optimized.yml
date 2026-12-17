@@ -118,6 +118,7 @@ jobs:
           ninja install
           ccache --show-stats
       - name: Package runtime DLLs and firmware
+        id: package
         timeout-minutes: 10
         run: |
           set -euo pipefail
@@ -180,23 +181,67 @@ jobs:
           cp COPYING COPYING.LIB stage/
           echo "Packaging complete at $(date)"
       - name: Smoke test packaged binaries
-        timeout-minutes: 5
+        timeout-minutes: 7
+        shell: pwsh
         run: |
-          set -euo pipefail
-          qemu=$(find stage -iname qemu-system-x86_64.exe -print -quit)
-          img=$(find stage -iname qemu-img.exe -print -quit)
-          test -n "$qemu" && test -n "$img"
-          smoke() {
-            echo "Testing: $*"
-            PATH=/usr/bin:/c/Windows/System32:/c/Windows timeout -k 5s 30s "$@"
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System.Runtime.InteropServices;
+          public static class NativeErrorMode {
+              [DllImport("kernel32.dll")]
+              public static extern uint SetErrorMode(uint mode);
           }
-          trap 'rm -f smoke.qcow2' EXIT
-          smoke "$qemu" --version
-          smoke "$img" --version
-          smoke "$qemu" -accel help
-          smoke "$img" create -f qcow2 smoke.qcow2 16M
-          smoke "$img" check smoke.qcow2
+          '@
+          $null = [NativeErrorMode]::SetErrorMode(0x8003)
+          $qemu = Get-ChildItem stage -Recurse -File -Filter qemu-system-x86_64.exe | Select-Object -First 1
+          $img = Get-ChildItem stage -Recurse -File -Filter qemu-img.exe | Select-Object -First 1
+          if (!$qemu -or !$img) { throw 'Required executables not found' }
+          function Invoke-Smoke {
+              param([System.IO.FileInfo]$Exe, [string[]]$Arguments)
+              Write-Host "Testing: $($Exe.FullName) $($Arguments -join ' ')"
+              $psi = [System.Diagnostics.ProcessStartInfo]::new()
+              $psi.FileName = $Exe.FullName
+              $psi.WorkingDirectory = $Exe.DirectoryName
+              $psi.UseShellExecute = $false
+              $psi.CreateNoWindow = $true
+              $psi.RedirectStandardOutput = $true
+              $psi.RedirectStandardError = $true
+              $psi.Environment['PATH'] = "$($Exe.DirectoryName);$env:SystemRoot\System32;$env:SystemRoot"
+              foreach ($arg in $Arguments) { $psi.ArgumentList.Add($arg) }
+              $p = [System.Diagnostics.Process]::Start($psi)
+              try {
+                  $stdout = $p.StandardOutput.ReadToEndAsync()
+                  $stderr = $p.StandardError.ReadToEndAsync()
+                  $timedOut = !$p.WaitForExit(60000)
+                  if ($timedOut) {
+                      $p.Kill($true)
+                      $null = $p.WaitForExit(5000)
+                  }
+                  if ($stdout.Wait(5000)) { Write-Host $stdout.Result }
+                  if ($stderr.Wait(5000)) { Write-Host $stderr.Result }
+                  if ($timedOut) { throw 'Native Windows process timed out after 60 seconds' }
+                  $hex = '0x{0:X8}' -f $p.ExitCode
+                  Write-Host "Exit code: $($p.ExitCode) ($hex)"
+                  if ($p.ExitCode -ne 0) { throw "Native Windows startup/test failed: $hex" }
+              } finally { $p.Dispose() }
+          }
+          $failed = @()
+          $disk = Join-Path $env:RUNNER_TEMP 'qemu-smoke.qcow2'
+          try {
+              foreach ($test in @(
+                  @{ Exe=$qemu; Arguments=@('--version') },
+                  @{ Exe=$img; Arguments=@('--version') },
+                  @{ Exe=$qemu; Arguments=@('-accel','help') },
+                  @{ Exe=$img; Arguments=@('create','-f','qcow2',$disk,'16M') },
+                  @{ Exe=$img; Arguments=@('check',$disk) }
+              )) {
+                  try { Invoke-Smoke @test }
+                  catch { $failed += $_.Exception.Message; Write-Warning $_.Exception.Message }
+              }
+          } finally { Remove-Item $disk -ErrorAction SilentlyContinue }
+          if ($failed.Count) { throw ($failed -join '; ') }
       - name: Upload binaries
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: qemu-windows-x64-${{ env.CPU_PROFILE }}-${{ env.TARGET_PROFILE }}-lto-${{ env.ENABLE_LTO }}
